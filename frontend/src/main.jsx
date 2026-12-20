@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
 
@@ -33,6 +33,11 @@ function App() {
   const [chatInput, setChatInput] = useState('');
   const [chatMessages, setChatMessages] = useState([]);
   const [chatLoading, setChatLoading] = useState(false);
+  const [paymentModal, setPaymentModal] = useState(null);
+  const [paymentProcessing, setPaymentProcessing] = useState(false);
+  const [paymentError, setPaymentError] = useState('');
+  const [bookingResult, setBookingResult] = useState(null);
+  const bookingInProgress = useRef(false);
   const [chatSuggestions, setChatSuggestions] = useState([
     'List movies',
     'List theatres',
@@ -70,6 +75,12 @@ function App() {
     const timer = window.setInterval(checkExpiry, 30_000);
     return () => window.clearInterval(timer);
   }, [auth]);
+
+  useEffect(() => {
+    if (!bookingResult) return;
+    const timer = window.setTimeout(() => setBookingResult(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [bookingResult]);
 
   const saveAuth = value => {
     setAuth(value);
@@ -182,32 +193,73 @@ function App() {
     });
   };
 
-  const checkout = async paymentMethod => {
-    if (!selectedShow || chosenSeats.length === 0) {
+  const getPaymentAmount = () => seats
+    .filter(seat => chosenSeats.includes(seat.seatNumber))
+    .reduce((total, seat) => {
+      const priceKey = `${seat.category.toLowerCase()}Price`;
+      return total + Number(selectedMovie?.[priceKey] || 0);
+    }, 0);
+
+  const formatCurrency = amount => new Intl.NumberFormat('en-IN', {
+    style: 'currency',
+    currency: 'INR',
+    maximumFractionDigits: 2
+  }).format(amount);
+
+  const openPayment = paymentMethod => {
+    if (chosenSeats.length === 0) {
       setMessage('Select at least one seat');
       return;
     }
-    const response = await fetch(`${API}/bookings`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${auth.token}`
-      },
-      body: JSON.stringify({
-        showTimeId: selectedShow.id,
-        seatNumbers: chosenSeats,
-        paymentMethod
-      })
+    setPaymentError('');
+    setPaymentModal({
+      method: paymentMethod,
+      amount: getPaymentAmount()
     });
-    const data = await response.json();
-    if (!response.ok) {
-      setMessage(data.detail || data.message || 'Booking failed');
+  };
+
+  const checkout = async paymentMethod => {
+    if (!selectedShow || chosenSeats.length === 0) {
+      setPaymentError('Select at least one seat');
       return;
     }
-    setMessage(`Booking confirmed! Booking #${data.bookingId}`);
-    setChosenSeats([]);
-    const seatsResponse = await fetch(`${API}/shows/${selectedShow.id}/seats`);
-    setSeats(await seatsResponse.json());
+    try {
+      const response = await fetch(`${API}/bookings`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${auth.token}`
+        },
+        body: JSON.stringify({
+          showTimeId: selectedShow.id,
+          seatNumbers: chosenSeats,
+          paymentMethod
+        })
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        setPaymentError(data.detail || data.message || 'Booking failed');
+        return;
+      }
+      setPaymentModal(null);
+      setBookingResult(data);
+      setChosenSeats([]);
+      const seatsResponse = await fetch(`${API}/shows/${selectedShow.id}/seats`);
+      setSeats(await seatsResponse.json());
+    } catch {
+      setPaymentError('Unable to complete payment. Please try again.');
+    }
+  };
+
+  const confirmPayment = async () => {
+    if (!paymentModal || bookingInProgress.current) return;
+    bookingInProgress.current = true;
+    setPaymentProcessing(true);
+    setPaymentError('');
+    await new Promise(resolve => window.setTimeout(resolve, 900));
+    await checkout(paymentModal.method);
+    bookingInProgress.current = false;
+    setPaymentProcessing(false);
   };
 
   const loadHistory = async () => {
@@ -265,6 +317,85 @@ function App() {
       </header>
 
       {message && <div className="notice">{message}<button onClick={() => setMessage('')}>×</button></div>}
+
+      {paymentModal && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={event => {
+          if (event.target === event.currentTarget && !paymentProcessing) setPaymentModal(null);
+        }}>
+          <section className="payment-modal" role="dialog" aria-modal="true" aria-labelledby="payment-title">
+            <button
+              className="modal-close"
+              type="button"
+              onClick={() => setPaymentModal(null)}
+              disabled={paymentProcessing}
+              aria-label="Close payment">
+              ×
+            </button>
+            <span className="modal-kicker">Confirm payment</span>
+            <h2 id="payment-title">{paymentModal.method.replaceAll('_', ' ')}</h2>
+
+            <div className="payment-summary">
+              <div>
+                <span>Movie</span>
+                <strong>{selectedMovie?.title}</strong>
+              </div>
+              <div>
+                <span>Show</span>
+                <strong>{selectedShow?.theatre?.name}</strong>
+              </div>
+              <div>
+                <span>Seats</span>
+                <strong>{chosenSeats.join(', ')}</strong>
+              </div>
+              <div className="payment-total">
+                <span>Amount payable</span>
+                <strong>{formatCurrency(paymentModal.amount)}</strong>
+              </div>
+            </div>
+
+            {paymentError && <p className="payment-error" role="alert">{paymentError}</p>}
+
+            <div className="payment-modal-actions">
+              <button
+                className="secondary-button"
+                type="button"
+                onClick={() => setPaymentModal(null)}
+                disabled={paymentProcessing}>
+                Cancel
+              </button>
+              <button
+                className="pay-button"
+                type="button"
+                onClick={confirmPayment}
+                disabled={paymentProcessing}>
+                {paymentProcessing
+                  ? 'Processing payment...'
+                  : `Pay ${formatCurrency(paymentModal.amount)}`}
+              </button>
+            </div>
+            <p className="demo-payment-note">Demo payment — no real money will be charged.</p>
+          </section>
+        </div>
+      )}
+
+      {bookingResult && (
+        <div className="modal-backdrop">
+          <section className="success-modal" role="dialog" aria-modal="true" aria-labelledby="success-title">
+            <div className="success-icon" aria-hidden="true">✓</div>
+            <span className="modal-kicker">Booking confirmed</span>
+            <h2 id="success-title">Payment successful</h2>
+            <p>Your seats are booked. Booking #{bookingResult.bookingId}</p>
+            <strong>{formatCurrency(bookingResult.totalAmount)}</strong>
+            <div className="success-actions">
+              <button type="button" onClick={() => setBookingResult(null)}>Close</button>
+              <button type="button" className="primary" onClick={() => {
+                setBookingResult(null);
+                loadHistory();
+              }}>View booking</button>
+            </div>
+          </section>
+        </div>
+      )}
 
       {view === 'movies' && (
         <main className="page">
@@ -417,7 +548,7 @@ function App() {
                   {['GPAY', 'PHONEPE', 'PAYTM', 'CREDIT_CARD', 'DEBIT_CARD'].map(method => (
                     <button
                       key={method}
-                      onClick={() => checkout(method)}
+                      onClick={() => openPayment(method)}
                       disabled={chosenSeats.length === 0}>
                       {method.replace('_', ' ')}
                     </button>
